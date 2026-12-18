@@ -44,7 +44,14 @@ BIN=$TMP/bin; mkdir -p "$BIN"
 #
 # hooks.sh needs exactly these real utilities; linking them in by absolute path keeps the rest of
 # the system out of reach.
-for u in uname grep sed sort; do ln -sf "$(command -v $u)" "$BIN/$u"; done
+for u in uname grep sed sort ls rm; do ln -sf "$(command -v $u)" "$BIN/$u"; done
+
+# ga_install deletes stale dkms trees with `rm -rf`. Those paths are absolute in a real install,
+# so the test points them at a scratch tree -- the same reason the stubs exist at all: a test for
+# "what would we delete" must not be able to delete the build machine's /usr/src or /var/lib/dkms.
+export GA_USR_SRC="$TMP/usr/src"
+export GA_DKMS_STATE="$TMP/var/lib/dkms"
+mkdir -p "$GA_USR_SRC" "$GA_DKMS_STATE"
 
 # hooks.sh as the package would ship it: placeholders substituted.
 VERSTR='1.0+test'
@@ -60,9 +67,13 @@ EOF
     chmod +x "$BIN/$1"
 }
 
+# The GNSS hook edits gpsd's AppArmor profile: point it at a scratch tree, never /etc. Exported,
+# so a case that sources hooks.sh without run_case cannot reach the real one either.
+AA=$TMP/apparmor.d
+export GA_AA_DIR="$AA"
 run_case() { # run_case <name> ; caller sets up stubs first
     : > "$TMP/calls"
-    ( PATH="$BIN"; . "$TMP/hooks.sh"; "$@" ) > "$TMP/out" 2>&1
+    ( PATH="$BIN"; GA_AA_DIR="$AA"; . "$TMP/hooks.sh"; "$@" ) > "$TMP/out" 2>&1
     cat "$TMP/out" >> "$TMP/calls"
 }
 
@@ -96,6 +107,63 @@ EOF
     check "removes the stray 1.0 (${fmt%%,*}...)" "dkms remove -m droidvm-guest-additions -v 1.0 --all" "$TMP/calls"
     check_absent "and leaves its own (unregistered) version alone" "-v 1.0+test --all" "$TMP/calls"
 done
+
+echo "== A stale dkms state directory is removed, not just unregistered (defect D4) =="
+# What an upgrade of this package left behind: the old version's sources are gone (dpkg deleted
+# them with the old package), so `dkms remove` fails with "Missing the module source directory"
+# and only the registration line is printed -- while /var/lib/dkms/<pkg>/<old> survives and
+# `dkms status` reports it as "broken ... Manual intervention is required!" from then on.
+OLD=1.0+droidvm.r13.gcccd9078
+mkdir -p "$GA_DKMS_STATE/droidvm-guest-additions/$OLD/build"
+: > "$GA_DKMS_STATE/droidvm-guest-additions/$OLD/build/make.log"
+ln -sfn "$OLD/7.0.0-30-generic/aarch64" \
+        "$GA_DKMS_STATE/droidvm-guest-additions/kernel-7.0.0-30-generic-aarch64"
+# dkms keeps the displaced IN-TREE modules here, not a version. Removing it is how a later
+# `dkms remove` leaves the guest with no virtio-gpu at all: the kernel package's own copies were
+# moved out of /lib/modules/<ver>/kernel/... to make room for ours and this is where they went.
+mkdir -p "$GA_DKMS_STATE/droidvm-guest-additions/original_module/7.0.0-30-generic/aarch64"
+: > "$GA_DKMS_STATE/droidvm-guest-additions/original_module/7.0.0-30-generic/aarch64/virtio-gpu.ko.zst"
+cat > "$BIN/dkms" <<EOF
+#!/bin/sh
+echo "dkms \$*" >> "$TMP/calls"
+# The broken entry is what dkms status reports for a version whose sources are missing; the
+# remove that would clear it fails, exactly as it does on the guest. (No backticks in here: the
+# heredoc is unquoted, so a command substitution in a comment would still run.)
+[ "\$*" = "status -m droidvm-guest-additions" ] && \
+    echo "droidvm-guest-additions/$OLD: broken. Missing the module source directory"
+case "\$*" in *"remove -m droidvm-guest-additions -v $OLD"*) exit 1 ;; esac
+exit 0
+EOF
+chmod +x "$BIN/dkms"
+stub modinfo 0; stub update-initramfs 0
+run_case ga_install
+check "still unregisters the stale version" \
+      "dkms remove -m droidvm-guest-additions -v $OLD --all" "$TMP/calls"
+if [ -e "$GA_DKMS_STATE/droidvm-guest-additions/$OLD" ]; then
+    bad "leaves $GA_DKMS_STATE/droidvm-guest-additions/$OLD behind (this is defect D4)"
+else ok "removes the stale state directory"; fi
+if [ -L "$GA_DKMS_STATE/droidvm-guest-additions/kernel-7.0.0-30-generic-aarch64" ]; then
+    bad "leaves a dangling kernel-* symlink behind"
+else ok "removes the dangling kernel-* symlink"; fi
+check_absent "never treats a kernel-* symlink as a version" \
+      "-v kernel-7.0.0-30-generic-aarch64" "$TMP/calls"
+check_absent "never treats original_module as a version" "-v original_module" "$TMP/calls"
+if [ -e "$GA_DKMS_STATE/droidvm-guest-additions/original_module/7.0.0-30-generic/aarch64/virtio-gpu.ko.zst" ]; then
+    ok "leaves the displaced in-tree modules in original_module alone"
+else bad "deleted original_module: a later dkms remove has no in-tree virtio-gpu to restore"; fi
+
+echo "== A stale state directory with no registration at all is still removed =="
+# `dkms status` says nothing (dkms 3.x skips a tree it cannot parse), so enumerating the status
+# output alone would never see this one; the directory listing is what finds it.
+ORPHAN=1.0+droidvm.r12.gdeadbee
+mkdir -p "$GA_DKMS_STATE/droidvm-guest-additions/$ORPHAN"
+mkdir -p "$GA_USR_SRC/droidvm-guest-additions-$ORPHAN"
+stub dkms 0; stub modinfo 0; stub update-initramfs 0
+run_case ga_install
+if [ -e "$GA_DKMS_STATE/droidvm-guest-additions/$ORPHAN" ] ||
+   [ -e "$GA_USR_SRC/droidvm-guest-additions-$ORPHAN" ]; then
+    bad "an unregistered leftover tree survives ga_install"
+else ok "removes an unregistered leftover tree"; fi
 
 echo "== Debian: removal rebuilds the initramfs for the RUNNING kernel =="
 stub dkms 0; stub update-initramfs 0
@@ -166,6 +234,88 @@ chmod +x "$BIN/modinfo"
 run_case ga_install
 check "confirms when it IS the dkms copy"  "virtio_gpu resolves to /lib/modules" "$TMP/calls"
 check_absent "and does not warn then"      "expected .../updates/dkms/" "$TMP/calls"
+
+echo "== The greeter gets its fallback background when the theme's wallpaper is missing (P-1) =="
+# What the appliance image ships: two themes naming a wallpaper that is not installed, with the
+# fallback colour switched off in both screens; a third theme whose wallpaper exists; a fourth
+# with an administrator's own theme.conf.user. Paths are absolute in a real install, so the theme
+# directory is redirected to a scratch tree for the same reason the dkms paths are.
+export GA_SDDM_THEMES="$TMP/usr/share/sddm/themes"
+for t in ubuntu-theme ubuntu-budgie-login; do
+    mkdir -p "$GA_SDDM_THEMES/$t"
+    cat > "$GA_SDDM_THEMES/$t/theme.conf" <<'EOF'
+[General]
+scale = 1.0
+
+[LockScreen]
+background            = "/usr/share/backgrounds/budgie/budgie-codename.png"
+use-background-color  = false
+background-color      = "#2f343f"
+
+[LoginScreen]
+background            = "/usr/share/backgrounds/budgie/budgie-codename.png"
+use-background-color  = false
+background-color      = "#2f343f"
+EOF
+done
+mkdir -p "$GA_SDDM_THEMES/has-wallpaper" "$TMP/wall"
+: > "$TMP/wall/present.png"
+cat > "$GA_SDDM_THEMES/has-wallpaper/theme.conf" <<EOF
+[LoginScreen]
+background = "$TMP/wall/present.png"
+use-background-color = false
+EOF
+mkdir -p "$GA_SDDM_THEMES/admin-owned"
+cp "$GA_SDDM_THEMES/ubuntu-theme/theme.conf" "$GA_SDDM_THEMES/admin-owned/theme.conf"
+echo "[LoginScreen]" > "$GA_SDDM_THEMES/admin-owned/theme.conf.user"
+ln -sf "$(command -v awk)" "$BIN/awk"; ln -sf "$(command -v basename)" "$BIN/basename"
+ln -sf "$(command -v dirname)" "$BIN/dirname"
+stub dkms 0; stub update-initramfs 0; stub modinfo 0
+run_case ga_install
+for t in ubuntu-theme ubuntu-budgie-login; do
+    f="$GA_SDDM_THEMES/$t/theme.conf.user"
+    if [ -f "$f" ]; then ok "$t: theme.conf.user written"; else bad "$t: no theme.conf.user"; continue; fi
+    check "$t: lock screen section overridden"  "[LockScreen]"  "$f"
+    check "$t: login screen section overridden" "[LoginScreen]" "$f"
+    [ "$(grep -c '^use-background-color=true$' "$f")" -eq 2 ] \
+        && ok "$t: exactly the two disabled sections are turned on" \
+        || bad "$t: expected two use-background-color=true lines, got $(grep -c 'use-background-color' "$f")"
+    check_absent "$t: the General section is not touched" "[General]" "$f"
+    cmp -s "$GA_SDDM_THEMES/$t/theme.conf" "$GA_SDDM_THEMES/ubuntu-theme/theme.conf" \
+        && ok "$t: the shipped theme.conf is not edited" || bad "$t: theme.conf changed"
+done
+check "says which theme it fixed" "sddm theme ubuntu-budgie-login: wallpaper missing" "$TMP/calls"
+[ -e "$GA_SDDM_THEMES/has-wallpaper/theme.conf.user" ] \
+    && bad "a theme whose wallpaper exists got a drop-in" || ok "a theme whose wallpaper exists is left alone"
+[ "$(cat "$GA_SDDM_THEMES/admin-owned/theme.conf.user")" = "[LoginScreen]" ] \
+    && ok "an existing theme.conf.user is the administrator's and is kept" \
+    || bad "an existing theme.conf.user was overwritten"
+# Idempotent: a reinstall finds the drop-ins already there and changes nothing.
+before=$(cat "$GA_SDDM_THEMES/ubuntu-theme/theme.conf.user")
+run_case ga_install
+[ "$(cat "$GA_SDDM_THEMES/ubuntu-theme/theme.conf.user")" = "$before" ] \
+    && ok "a reinstall leaves the drop-in as it was" || bad "a reinstall rewrote the drop-in"
+check_absent "and does not report it again" "wallpaper missing" "$TMP/calls"
+# No theme directory at all (a headless guest): nothing happens, nothing fails.
+export GA_SDDM_THEMES="$TMP/no-such-dir"
+run_case ga_install
+check_absent "a guest without sddm is not touched" "sddm theme" "$TMP/calls"
+
+echo "== GNSS: gpsd's AppArmor profile gets the virtio-console ports, once, and loses them again =="
+mkdir -p "$AA/local"
+echo "/dev/ttyXYZ0 rw," > "$AA/local/usr.sbin.gpsd"   # an admin's own line, which must survive
+stub udevadm 0
+run_case ga_gnss_install
+run_case ga_gnss_install
+check "adds the vport rule"               "/dev/vport[0-9]*p[0-9]* rw," "$AA/local/usr.sbin.gpsd"
+[ "$(grep -c 'vport' "$AA/local/usr.sbin.gpsd")" -eq 1 ] && ok "only once" || bad "only once"
+check "re-triggers the ports for udev"    "udevadm trigger --subsystem-match=virtio-ports --action=add" "$TMP/calls"
+run_case ga_gnss_remove
+check_absent "removal takes it back"       "vport" "$AA/local/usr.sbin.gpsd"
+check "and leaves the admin's line"       "/dev/ttyXYZ0 rw," "$AA/local/usr.sbin.gpsd"
+rm -rf "$AA"
+run_case ga_gnss_install
+[ ! -e "$AA" ] && ok "no AppArmor, nothing written" || bad "no AppArmor, nothing written"
 
 echo
 echo "$PASS passed, $FAIL failed"

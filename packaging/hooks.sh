@@ -13,6 +13,12 @@ set -e
 PKG=@PKG@
 VER=@VER@
 
+# Where dkms keeps the sources it was handed and the per-version state it builds in. Absolute in
+# every real install; overridable so tests/test-hooks.sh can exercise the `rm -rf` below against a
+# scratch tree instead of the build machine's own /usr/src and /var/lib/dkms.
+GA_USR_SRC=${GA_USR_SRC:-/usr/src}
+GA_DKMS_STATE=${GA_DKMS_STATE:-/var/lib/dkms}
+
 ga_msg()  { echo "$PKG: $*"; }
 ga_warn() { echo "$PKG: warning: $*" >&2; }
 
@@ -93,13 +99,111 @@ ga_add_render_groups() {
 	return 0
 }
 
+# Make the greeter readable when its theme's wallpaper is not on the image.
+#
+# The appliance's SDDM themes (ubuntu-theme, ubuntu-budgie-login) point `background=` at a
+# wallpaper package that is not installed, and set `use-background-color=false`, so the fallback
+# colour is never painted either. The greeter then draws on the bare X root -- white -- with a
+# transparent password field whose text and dots default to #FFFFFF: the user types the password,
+# the field takes it, and nothing is visible (E2E-vpu P-1, diagnosed in DIAG-P1). It is only an
+# appearance defect, but it looks like "the VM cannot be logged into", which is the first thing a
+# new user sees.
+#
+# SDDM merges <theme>/theme.conf.user over theme.conf, so the package drops one in that turns the
+# fallback colour on, for every section of every theme whose wallpaper is missing. The shipped
+# theme.conf is not edited (a later wallpaper package restores the intended look without a
+# conflict), a theme.conf.user that already exists is the administrator's and is left alone, and a
+# theme whose wallpaper IS present is not touched.
+GA_SDDM_THEMES=${GA_SDDM_THEMES:-/usr/share/sddm/themes}
+ga_fix_greeter_background() {
+	[ -d "$GA_SDDM_THEMES" ] || return 0
+	for conf in "$GA_SDDM_THEMES"/*/theme.conf; do
+		[ -f "$conf" ] || continue
+		[ -e "$conf.user" ] && continue
+		# Every `background=` path the theme names; the fix applies when at least one is absent.
+		missing=0
+		for bg in $(sed -n 's/^[[:space:]]*background[[:space:]]*=[[:space:]]*"\{0,1\}\([^"[:space:]]*\).*/\1/p' "$conf"); do
+			case "$bg" in /*) [ -e "$bg" ] || missing=1 ;; esac
+		done
+		[ "$missing" -eq 1 ] || continue
+		# Re-emit each section header once, followed by the override, for every section that
+		# disables the fallback colour. Section names differ between themes, so they are read
+		# rather than assumed.
+		user=$(awk '
+			/^[[:space:]]*\[/ { section = $0; printed = 0; next }
+			/^[[:space:]]*use-background-color[[:space:]]*=[[:space:]]*false/ {
+				if (!printed) { print section; printed = 1 }
+				print "use-background-color=true"
+			}' "$conf")
+		[ -n "$user" ] || continue
+		theme=$(basename "$(dirname "$conf")")
+		{
+			echo "# $PKG: the wallpaper this theme names is not installed; paint the fallback"
+			echo "# colour so the greeter (and the password field) is visible. Delete to undo."
+			echo "$user"
+		} > "$conf.user" 2>/dev/null && ga_msg "sddm theme $theme: wallpaper missing, enabling its fallback background colour"
+	done
+	# Cosmetic; never let it fail the install (see ga_add_render_groups).
+	return 0
+}
+
+# The GNSS receiver (udev/60-droidvm-gnss.rules) needs no module, but gpsd only reads it if its
+# AppArmor profile lets it open the port: Ubuntu's lists ttys, pps and rfcomm, and a virtio-console
+# port is /dev/vportNpM (the udev symlink does not help, AppArmor checks the real node). The profile
+# includes local/usr.sbin.gpsd for exactly this, so the rule goes there, between markers that let
+# ga_gnss_remove take back only what it added. gpsd itself is optional: a guest without it has the
+# port and no reader, and gets the profile line ready for when gpsd is installed.
+# GA_AA_DIR is for tests/test-hooks.sh, which must not touch the machine it runs on.
+GA_AA_DIR=${GA_AA_DIR:-/etc/apparmor.d}
+GA_AA_LOCAL=$GA_AA_DIR/local/usr.sbin.gpsd
+GA_AA_BEGIN="# BEGIN @PKG@: the DroidVM GNSS receiver is a virtio-console port"
+GA_AA_END="# END @PKG@"
+
+ga_gnss_reload() {
+	if [ -f "$GA_AA_DIR/usr.sbin.gpsd" ] && command -v apparmor_parser >/dev/null 2>&1 \
+	   && [ -d /sys/kernel/security/apparmor ]; then
+		apparmor_parser -r "$GA_AA_DIR/usr.sbin.gpsd" 2>/dev/null \
+			|| ga_warn "could not reload gpsd's AppArmor profile"
+	fi
+	if command -v udevadm >/dev/null 2>&1; then
+		udevadm control --reload 2>/dev/null || true
+		# A port that is already there gets the rule now, not at the next boot.
+		udevadm trigger --subsystem-match=virtio-ports --action=add 2>/dev/null || true
+	fi
+}
+
+ga_gnss_install() {
+	if [ -d "$GA_AA_DIR" ] && ! grep -qxF "$GA_AA_BEGIN" "$GA_AA_LOCAL" 2>/dev/null; then
+		[ -d "${GA_AA_LOCAL%/*}" ] || mkdir -p "${GA_AA_LOCAL%/*}" || return 0
+		printf '%s\n%s\n%s\n' "$GA_AA_BEGIN" '/dev/vport[0-9]*p[0-9]* rw,' "$GA_AA_END" \
+			>> "$GA_AA_LOCAL" && ga_msg "let gpsd open virtio-console ports ($GA_AA_LOCAL)"
+	fi
+	ga_gnss_reload
+	return 0
+}
+
+ga_gnss_remove() {
+	if grep -qxF "$GA_AA_BEGIN" "$GA_AA_LOCAL" 2>/dev/null; then
+		sed -i "\|^$GA_AA_BEGIN\$|,\|^$GA_AA_END\$|d" "$GA_AA_LOCAL" || true
+	fi
+	ga_gnss_reload
+	return 0
+}
+
 ga_install() {
 	ga_add_render_groups
+	ga_fix_greeter_background
+	ga_gnss_install
 
 	# Idempotent: a reinstall or a failed previous attempt must not wedge the tree.
 	if dkms status -m "$PKG" -v "$VER" 2>/dev/null | grep -q .; then
 		dkms remove -m "$PKG" -v "$VER" --all >/dev/null 2>&1 || true
 	fi
+	# `dkms remove` refuses to unregister a version whose sources are gone ("Missing the module
+	# source directory ... Manual intervention is required!") and leaves its state directory
+	# behind; `dkms add` then fails on the leftover. dpkg/rpm have just unpacked this exact
+	# version's sources, so whatever the old state directory holds is stale by construction.
+	rm -rf "$GA_DKMS_STATE/$PKG/$VER"
 
 	# Also drop OTHER versions of this module that no package owns. The pre-packaging installer
 	# registered a bare "1.0" straight into /usr/src, and a guest that ran it still has that
@@ -109,12 +213,35 @@ ga_install() {
 	# dkms 3.x prints "name/version, kernel, arch: state"; 2.x prints "name, version, kernel, ...".
 	# Stripping the name with either separator and then everything from the next , or : leaves the
 	# version under both.
-	for other in $(dkms status -m "$PKG" 2>/dev/null \
-	               | sed -e "s|^$PKG[/,] *||" -e 's|[,:].*||' | sort -u); do
+	#
+	# Enumerate from the state DIRECTORY as well as from `dkms status`, and take the directory out
+	# along with the registration. Unregistering alone is what defect D4 was: an upgrade of this
+	# package printed "removing unowned dkms registration <pkg>/<old>" and `dkms status` still
+	# reported "<pkg>/<old>: broken ... Missing the module source directory ... Manual intervention
+	# is required!" afterwards, because `dkms remove` cannot act on a version whose sources the old
+	# package's own removal already deleted, and $GA_DKMS_STATE/$PKG/<old> survived it. The
+	# leftover is not cosmetic: it is reported as broken for the life of the guest and it is what
+	# `dkms autoinstall` trips over on the next kernel upgrade.
+	for other in $({ dkms status -m "$PKG" 2>/dev/null \
+	                   | sed -e "s|^$PKG[/,] *||" -e 's|[,:].*||'
+	                 ls "$GA_DKMS_STATE/$PKG" 2>/dev/null; } | sort -u); do
 		[ -n "$other" ] && [ "$other" != "$VER" ] || continue
-		ga_msg "removing unowned dkms registration $PKG/$other"
+		# Not every name under $GA_DKMS_STATE/$PKG is a version. kernel-<ver>-<arch> are dkms's
+		# own symlinks into the version directories, and original_module holds the IN-TREE
+		# modules dkms moved aside to install ours -- deleting that is how a later
+		# `dkms remove` leaves the guest with no virtio-gpu at all, since the kernel package's
+		# own copies are no longer where it put them.
+		case "$other" in kernel-*|original_module) continue ;; esac
+		ga_msg "removing stale dkms registration $PKG/$other"
 		dkms remove -m "$PKG" -v "$other" --all >/dev/null 2>&1 || true
-		rm -rf "/usr/src/$PKG-$other"
+		rm -rf "$GA_USR_SRC/$PKG-$other" "$GA_DKMS_STATE/$PKG/$other"
+	done
+	# Those version directories were the targets of dkms's kernel-<ver>-<arch> convenience
+	# symlinks; a dangling one makes `dkms status` complain in its own right.
+	for link in "$GA_DKMS_STATE/$PKG"/kernel-*; do
+		if [ -L "$link" ] && [ ! -e "$link" ]; then
+			rm -f "$link"
+		fi
 	done
 
 	dkms add -m "$PKG" -v "$VER" || {
@@ -199,6 +326,7 @@ ga_install() {
 }
 
 ga_remove() {
+	ga_gnss_remove
 	if dkms status -m "$PKG" -v "$VER" 2>/dev/null | grep -q .; then
 		ga_msg "removing dkms modules"
 		dkms remove -m "$PKG" -v "$VER" --all || ga_warn "dkms remove failed"
