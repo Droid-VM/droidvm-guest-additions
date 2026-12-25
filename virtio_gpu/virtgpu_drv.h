@@ -78,6 +78,11 @@
 #define DRM_BUDDY_CLEAR_ALLOCATION	GPU_BUDDY_CLEAR_ALLOCATION
 #endif
 
+/* 7.2 renamed struct drm_atomic_state, and nothing else about it. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
+#define drm_atomic_state		drm_atomic_commit
+#endif
+
 /* drm_buddy_free_list() gained the flags argument with clear-page tracking in 6.10. */
 #ifdef DRM_BUDDY_CLEAR_ALLOCATION
 #define droidvm_drm_buddy_free_list(mm, objects) \
