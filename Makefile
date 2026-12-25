@@ -17,3 +17,8 @@ clean:
 	$(MAKE) -C virtio_media clean KDIR=$(KDIR)
 	$(MAKE) -C droidvm_compass clean KDIR=$(KDIR)
 	$(MAKE) -C droidvm_vibrator clean KDIR=$(KDIR)
+
+check-build:
+	$(CURDIR)/scripts/check_build.sh --kdir "$(KDIR)"
+
+.PHONY: all clean check-build

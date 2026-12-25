@@ -41,6 +41,8 @@
 #define VIRTIO_GPU_MAP_INFO_POOL      (1u << 31)
 #endif
 
+#include <linux/version.h>
+
 #include <drm/drm_atomic.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_encoder.h>
@@ -49,17 +51,19 @@
 #include <drm/drm_gem.h>
 #include <drm/drm_gem_shmem_helper.h>
 #include <drm/drm_ioctl.h>
+/* 7.1 moved the buddy allocator to the generic <linux/gpu_buddy.h> library (CONFIG_GPU_BUDDY,
+ * still selected by DRM_BUDDY): struct drm_buddy became struct gpu_buddy and every drm_buddy_*
+ * symbol / DRM_BUDDY_* flag was renamed gpu_buddy_* / GPU_BUDDY_* 1:1 with unchanged signatures.
+ * Include <linux/gpu_buddy.h> directly on 7.1+ instead of relying on <drm/drm_buddy.h> to
+ * re-export it, and map the pre-7.1 spellings below. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
+#include <linux/gpu_buddy.h>
+#else
 #include <drm/drm_buddy.h>
+#endif
 #include <drm/drm_probe_helper.h>
 #include <drm/virtgpu_drm.h>
 
-#include <linux/version.h>
-
-/* 7.1 moved the buddy allocator to the generic <linux/gpu_buddy.h> library (built-in
- * CONFIG_GPU_BUDDY, still selected by DRM_BUDDY): struct drm_buddy became struct gpu_buddy and
- * every drm_buddy_* symbol / DRM_BUDDY_* flag was renamed gpu_buddy_* / GPU_BUDDY_* 1:1 with
- * unchanged signatures. <drm/drm_buddy.h> still exists but only carries print helpers, so keep
- * the pre-7.1 spellings below and map them here. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
 #define drm_buddy			gpu_buddy
 #define drm_buddy_block			gpu_buddy_block
