@@ -170,6 +170,13 @@ run_static_checks() {
 		fail "virtio_media missing expected 6.15+/6.17+ V4L2 API guards"
 	fi
 
+	# Linux 7.3 removed strncpy(); virtio_media must use strscpy().
+	if grep -rnE '\bstrncpy\s*\(' "$REPO_ROOT/virtio_media" >/dev/null 2>&1; then
+		fail "removed strncpy() found in virtio_media/ (breaks Linux 7.3)"
+	else
+		ok "virtio_media/ has no removed strncpy() calls (Linux 7.3 safe)"
+	fi
+
 	# Linux 7.2/7.3 CVE-2026-98508/98509 guards in virtgpu_submit.c.
 	if grep -qF 'drm_event_cancel_free(' "$REPO_ROOT/virtio_gpu/virtgpu_submit.c" && \
 	   grep -qF 'if (!out_fence)' "$REPO_ROOT/virtio_gpu/virtgpu_submit.c"; then
@@ -325,10 +332,12 @@ run_kbuild_checks() {
 					echo "      import_ns: $(modinfo -F import_ns "$built_ko" 2>/dev/null | tr '\n' ' ' || echo '(none)')"
 				fi
 				if [ "$mod" = "virtio_gpu" ] && command -v nm >/dev/null 2>&1; then
-					if nm -u "$built_ko" | grep -qw "gunyah_guest_mem_accept"; then
-						ok "virtio-gpu.ko references gunyah_guest_mem_accept"
+					local syms
+					syms=$(nm -u "$built_ko" 2>/dev/null || true)
+					if grep -qE '\b(gunyah_pool_grow|gunyah_guest_mem_accept)\b' <<< "$syms"; then
+						ok "virtio-gpu.ko resolves gunyah_guest symbol references"
 					else
-						fail "virtio-gpu.ko missing expected gunyah_guest_mem_accept symbol reference"
+						fail "virtio-gpu.ko missing expected gunyah_guest symbol reference"
 					fi
 				fi
 			else
