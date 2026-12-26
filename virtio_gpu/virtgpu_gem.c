@@ -74,7 +74,15 @@ int virtio_gpu_mode_dumb_create(struct drm_file *file_priv,
 	args->size = pitch * args->height;
 	args->size = ALIGN(args->size, PAGE_SIZE);
 
-	params.format = virtio_gpu_translate_format(VIRTIO_GPU_PRIMARY_FORMAT);
+	/*
+	 * A host with neither blobs nor 3D goes by the format of the resource:
+	 * SET_SCANOUT does not carry the framebuffer's. What draws into dumb
+	 * buffers there (Xorg, Plymouth, the console) makes XRGB8888 ones, as
+	 * with the mainline driver; QEMU showed them with red and blue swapped.
+	 */
+	params.format = virtio_gpu_translate_format(
+		vgdev->has_resource_blob || vgdev->has_virgl_3d ?
+			VIRTIO_GPU_PRIMARY_FORMAT : DRM_FORMAT_HOST_XRGB8888);
 	params.width = args->width;
 	params.height = args->height;
 	params.size = args->size;
